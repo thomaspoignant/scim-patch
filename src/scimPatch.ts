@@ -71,6 +71,8 @@ const CORE_SCHEMA_GROUP = 'urn:ietf:params:scim:schemas:core:2.0:Group';
 // Keys that would let a patch reach Object.prototype (prototype pollution, GHSA-9m6g-wc8r-q59c).
 const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MONO_VALUED_SEARCH_ERROR = 'Impossible to search on a mono valued attribute.';
+// Default of the maxCopiedEntries option, see ValueCopier.
+const DEFAULT_MAX_COPIED_ENTRIES = 1_000;
 
 export const PATCH_OPERATION_SCHEMA = 'urn:ietf:params:scim:api:messages:2.0:PatchOp';
 /*
@@ -109,6 +111,7 @@ export function scimPatch<T extends ScimResource>(scimResource: T, patchOperatio
         scimResource = JSON.parse(JSON.stringify(scimResource));
     }
 
+    const copier = new ValueCopier(options.maxCopiedEntries);
     return patchOperations.reduce((patchedResource, patch) => {
         switch (patch.op) {
             case 'remove':
@@ -118,7 +121,7 @@ export function scimPatch<T extends ScimResource>(scimResource: T, patchOperatio
             case 'Add':
             case 'replace':
             case 'Replace':
-                return applyAddOrReplaceOperation(patchedResource, patch, !!options.treatMissingAsAdd);
+                return applyAddOrReplaceOperation(patchedResource, patch, copier, !!options.treatMissingAsAdd);
             default:
                 throw new InvalidScimPatchRequest(`Operator is invalid for SCIM patch request. ${patch}`);
         }
@@ -281,7 +284,8 @@ function applyRemoveOperation<T extends ScimResource>(scimResource: T, patch: Sc
 }
 
 
-function applyAddOrReplaceOperation<T extends ScimResource>(scimResource: T, patch: ScimPatchAddReplaceOperation, treatMissingAsAdd: boolean): T {
+function applyAddOrReplaceOperation<T extends ScimResource>(scimResource: T, patch: ScimPatchAddReplaceOperation,
+                                                            copier: ValueCopier, treatMissingAsAdd: boolean): T {
     // We manipulate the object directly without knowing his property, that's why we use any.
     // let resource: Record<string, any> = scimResource;
     let resources_scoped: Record<string, any>[];
@@ -291,14 +295,14 @@ function applyAddOrReplaceOperation<T extends ScimResource>(scimResource: T, pat
     const resolvedKeys: ResolvedKeys = new Map();
 
     if (!patch.path)
-        return addOrReplaceAttribute(scimResource, patch, resolvedKeys);
+        return addOrReplaceAttribute(scimResource, patch, resolvedKeys, copier);
 
     // We navigate till the second to last of the path.
     const paths = resolvePaths(patch.path);
     const lastSubPath = paths[paths.length - 1];
 
     try {
-        resources_scoped = navigate(scimResource, paths);
+        resources_scoped = navigate(scimResource, paths, {copier});
     } catch(e) {
         if (e instanceof FilterOnEmptyArray || e instanceof FilterArrayTargetNotFound) {
             const resource: Record<string, any> = e.schema;
@@ -321,7 +325,7 @@ function applyAddOrReplaceOperation<T extends ScimResource>(scimResource: T, pat
                 rejectDangerousKey(parsedPath.attrPath);
                 const result: any = {};
                 result[parsedPath.attrPath] = parsedPath.compValue;
-                result[lastSubPath] = addOrReplaceAttribute(undefined, patch, resolvedKeys, true);
+                result[lastSubPath] = addOrReplaceAttribute(undefined, patch, resolvedKeys, copier, true);
                 resource[e.attrName] = [...(existing ?? []), result];
                 return scimResource;
             } else if (
@@ -336,6 +340,7 @@ function applyAddOrReplaceOperation<T extends ScimResource>(scimResource: T, pat
               return applyAddOrReplaceOperation(
                 scimResource,
                 { ...patch, op: "add" },
+                copier,
                 false
               );
             }
@@ -346,7 +351,7 @@ function applyAddOrReplaceOperation<T extends ScimResource>(scimResource: T, pat
     if (!IS_ARRAY_SEARCH.test(lastSubPath)) {
         for (const resource of resources_scoped) {
             const key = resolveKey(resource, lastSubPath);
-            resource[key] = addOrReplaceAttribute(resource[key], patch, resolvedKeys);
+            resource[key] = addOrReplaceAttribute(resource[key], patch, resolvedKeys, copier);
         }
         return scimResource;   
     }
@@ -379,7 +384,7 @@ function applyAddOrReplaceOperation<T extends ScimResource>(scimResource: T, pat
                 // An element is a primitive value or an object (RFC 7643 section 2.4), "remove" is the way to delete it.
                 if (patch.value === null)
                     throw new InvalidScimPatchOp(`The elements of a multi-valued attribute can't be null (${patch.path}).`);
-                array[i] = addOrReplaceAttribute(array[i], patch, resolvedKeys);
+                array[i] = addOrReplaceAttribute(array[i], patch, resolvedKeys, copier);
             }
         }
     }
@@ -415,10 +420,10 @@ function extractArray(subPath: string, schema: any): ScimSearchQuery {
  * navigate allow to get the sub object who want to edit with the patch operation.
  * @param inputSchema the initial ScimResource
  * @param paths an Array who contains the path of the sub object
- * @param options options used while calling navigate
+ * @param options options used while calling navigate, with a copier to count the containers created under several elements
  * @return the parent object of the element we want to edit
  */
-function navigate(inputSchema: any, paths: string[], options: NavigateOptions = {}): Record<string, unknown>[] {
+function navigate(inputSchema: any, paths: string[], options: NavigateOptions & {copier?: ValueCopier} = {}): Record<string, unknown>[] {
     let schemas: any[] = [inputSchema];
     for (let i = 0; i < paths.length - 1; i++) {
         const subPath = paths[i];
@@ -448,6 +453,7 @@ function navigate(inputSchema: any, paths: string[], options: NavigateOptions = 
                 }
             });
         } else {
+            const hasSeveralParents = schemas.length > 1;
             schemas = schemas.flatMap((schema)=>{
                 // Only treat own properties as existing. Following inherited keys (e.g. toString)
                 // would resolve to shared built-ins and allow prototype pollution
@@ -458,6 +464,9 @@ function navigate(inputSchema: any, paths: string[], options: NavigateOptions = 
                     : undefined;
                 if (!existing && options.isRemoveOp)
                     throw new InvalidRemoveOpPath();
+
+                if (!existing && hasSeveralParents)
+                    options.copier?.count(1);
 
                 return existing || (schema[subPath] = {});
             });
@@ -484,20 +493,23 @@ function navigate(inputSchema: any, paths: string[], options: NavigateOptions = 
  * @param property The property we want to replace
  * @param patch The patch operation
  * @param resolvedKeys The keys of the patch value already parsed for this operation
+ * @param copier gives each element its own copy of the value
  * @param multiValuedPathFilter True if thi is a multivalued path filter query
  * @return the patched property
  */
-function addOrReplaceAttribute(property: any, patch: ScimPatchAddReplaceOperation, resolvedKeys: ResolvedKeys,
+function addOrReplaceAttribute(property: any, patch: ScimPatchAddReplaceOperation, resolvedKeys: ResolvedKeys, copier: ValueCopier,
                                multiValuedPathFilter?: boolean): any {
+    copier.startWrite(patch);
+
     if (Array.isArray(property)) {
         if (Array.isArray(patch.value)) {
             // if we're adding an array, we need to remove duplicated values from existing array
             if (isAddOperation(patch.op)) {
                 const valuesToAdd = patch.value.filter(item => !deepIncludes(property, item));
-                return property.concat(valuesToAdd);
+                return property.concat(copier.own(valuesToAdd));
             }
             // else this is a replace operation
-            return patch.value;
+            return copier.own(patch.value);
         }
 
         if(isReplaceOperation(patch.op)){
@@ -505,21 +517,21 @@ function addOrReplaceAttribute(property: any, patch: ScimPatchAddReplaceOperatio
             if (patch.value === null)
                 return [];
             return property.map( 
-                (it) => addOrReplaceAttribute(it, patch, resolvedKeys, multiValuedPathFilter)
+                (it) => addOrReplaceAttribute(it, patch, resolvedKeys, copier, multiValuedPathFilter)
             );
         }
         const a = property;
         if (!deepIncludes(a, patch.value))
-            a.push(patch.value);
+            a.push(copier.own(patch.value));
         return a;
     }
 
     if (property !== null && typeof property === 'object') {
-        return addOrReplaceObjectAttribute(property, patch, resolvedKeys, multiValuedPathFilter);
+        return addOrReplaceObjectAttribute(property, patch, resolvedKeys, copier, multiValuedPathFilter);
     }
 
     // If the target location specifies a single-valued attribute, the existing value is replaced.
-    return patch.value;
+    return copier.own(patch.value);
 }
 
 /**
@@ -527,9 +539,10 @@ function addOrReplaceAttribute(property: any, patch: ScimPatchAddReplaceOperatio
  * @param property The property we want to replace
  * @param patch The patch operation
  * @param resolvedKeys The keys of the patch value already parsed for this operation
+ * @param copier gives each element its own copy of the value
  * @param multiValuedPathFilter True if thi is a multivalued path filter query
  */
-function addOrReplaceObjectAttribute(property: any, patch: ScimPatchAddReplaceOperation, resolvedKeys: ResolvedKeys,
+function addOrReplaceObjectAttribute(property: any, patch: ScimPatchAddReplaceOperation, resolvedKeys: ResolvedKeys, copier: ValueCopier,
                                      multiValuedPathFilter?: boolean): any {
     if (patch.value === null || typeof patch.value !== 'object') {
         // Without a path the property is the resource itself, which only a set of attributes can patch.
@@ -546,7 +559,7 @@ function addOrReplaceObjectAttribute(property: any, patch: ScimPatchAddReplaceOp
             keyPath = resolvePaths(key);
             resolvedKeys.set(key, keyPath);
         }
-        assign(property, keyPath, value, patch.op);
+        assign(property, keyPath, copier.own(value), patch.op, copier);
     }
     return property;
 }
@@ -557,8 +570,9 @@ function addOrReplaceObjectAttribute(property: any, patch: ScimPatchAddReplaceOp
  * @param keyPath an array which represent the path of the nested object
  * @param value value to assign
  * @param op patch operation
+ * @param copier counts the containers created under several elements
  */
-function assign(obj:any, keyPath:Array<string>, value:any, op: string) {
+function assign(obj:any, keyPath:Array<string>, value:any, op: string, copier: ValueCopier) {
     const lastKeyIndex = keyPath.length-1;
     for (let i = 0; i < lastKeyIndex; ++ i) {
         const key = keyPath[i];
@@ -567,7 +581,7 @@ function assign(obj:any, keyPath:Array<string>, value:any, op: string) {
         // instead of descending into a shared built-in (GHSA-2mhw-wcx5-v3xj).
         // A null attribute is unassigned, so it is replaced with a container as well.
         const existing = Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
-        obj = existing ?? (obj[key] = {});
+        obj = existing ?? (obj[key] = copier.own({}));
         if (!isComplexAttribute(obj))
             throw new InvalidScimPatchOp(`Attribute "${key}" is not a complex attribute, it can't contain sub-attributes.`);
     }
@@ -717,6 +731,68 @@ function isAddOperation(operation: string): boolean {
  */
 function isReplaceOperation(operation: string): boolean {
     return operation !== undefined && operation.toLowerCase() === 'replace';
+}
+
+/**
+ * An object or array written to several elements must be copied for each of them. If they shared it, changing one
+ * would change the others, and each level of a path would multiply the number of elements to visit by its size:
+ * less than 1 KB of operations could block the event loop or exhaust the memory.
+ * The copies can grow just as fast, so one scimPatch() call can only copy maxCopiedEntries of them. The first
+ * element gets the value itself and primitive values are not copied, so neither counts towards the limit.
+ */
+class ValueCopier {
+    private patch?: ScimPatchAddReplaceOperation;
+    private isCopying = false;
+    private copiedEntries = 0;
+
+    constructor(private readonly maxCopiedEntries: number = DEFAULT_MAX_COPIED_ENTRIES) {
+    }
+
+    /** To call before each write: only the first write of an operation can use the value itself. */
+    startWrite(patch: ScimPatchAddReplaceOperation): void {
+        this.isCopying = patch === this.patch;
+        this.patch = patch;
+    }
+
+    /** Return the value to store for the current write. */
+    own(value: any): any {
+        return this.isCopying ? this.copy(value) : value;
+    }
+
+    // Not recursive, because a deeply nested value would overflow the stack when maxCopiedEntries is high.
+    private copy(value: any): any {
+        const root = [value];
+        const containers: any[] = [root];
+        for (const container of containers) {
+            for (const key of Object.keys(container)) {
+                const child = container[key];
+                if (!Array.isArray(child) && !isPlainObject(child))
+                    continue;
+                this.count(1 + Object.keys(child).length);
+                // Not {...child}: it compiles to Object.assign(), which would run the "__proto__" setter.
+                container[key] = Array.isArray(child) ? [...child] : Object.fromEntries(Object.entries(child));
+                containers.push(container[key]);
+            }
+        }
+        return root[0];
+    }
+
+    count(entries: number): void {
+        this.copiedEntries += entries;
+        // Written this way so that NaN refuses every copy instead of removing the limit.
+        if (!(this.copiedEntries <= this.maxCopiedEntries))
+            throw new InvalidScimPatchOp('The operations copy a value to too many elements.');
+    }
+}
+
+/**
+ * Object literals, including those of another realm, but not dates or class instances.
+ */
+function isPlainObject(value: any): boolean {
+    if (value === null || typeof value !== 'object')
+        return false;
+    const prototype = Object.getPrototypeOf(value);
+    return prototype === null || Object.getPrototypeOf(prototype) === null;
 }
 
 class ScimSearchQuery {

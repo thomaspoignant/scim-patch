@@ -50,6 +50,9 @@ export interface ScimPatchOptions {
   mutateDocument?: boolean
   // if true, missing attributes to be replaced will be treated as an ADD.
   treatMissingAsAdd?: boolean
+  // how many objects, arrays and entries one call can copy when it writes a value to several elements (default: 1000).
+  // It protects against small patches that use a lot of CPU and memory.
+  maxCopiedEntries?: number
 }
 
 // filterWithQueryOptions: options used while calling filterWithQuery
