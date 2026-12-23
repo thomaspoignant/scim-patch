@@ -992,6 +992,12 @@ describe('SCIM PATCH', () => {
             return done();
         });
 
+        it('REMOVE: with no path and a capital first letter for operation', done => {
+            const patch = <ScimPatchRemoveOperation>{op: 'Remove'};
+            expect(() => scimPatch(scimUser, [patch])).to.throw(NoPathInScimPatchOp);
+            return done();
+        });
+
         it('REMOVE: first level property with path', done => {
             const patch: ScimPatchRemoveOperation = {op: 'remove', path: 'active'};
             const afterPatch = scimPatch(scimUser, [patch]);

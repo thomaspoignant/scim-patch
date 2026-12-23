@@ -123,6 +123,21 @@ const patchedUser = scimPatch(scimUser, patch, {treatMissingAsAdd: false});
 // patchedUser.addresses[0].country === "Australia"
 ```
 
+##### Max Copied Entries
+
+When an operation writes an object or an array to several elements (for example `path: 'entitlements.scopes'` with an
+array as value), each element gets its own copy. To keep a small patch from using a lot of CPU and memory, one
+`scimPatch()` call can copy up to 1,000 objects, arrays and entries this way, and throws `InvalidScimPatchOp` above that.  
+Strings, numbers and booleans do not count, and neither does a value written only once, whatever its size.
+
+If your clients need more, raise the limit with `maxCopiedEntries`. Only raise it as far as you need: the work a small
+patch can cause grows with it.
+
+```typescript
+// The options you pass replace all the defaults, so set the other ones too.
+const patchedUser = scimPatch(scimUser, patch, {mutateDocument: true, treatMissingAsAdd: true, maxCopiedEntries: 5000});
+```
+
 # How can I contribute?
 See the [contributor's guide](CONTRIBUTING.md) for some helpful tips.
 
