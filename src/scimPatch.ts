@@ -59,11 +59,10 @@ export {
  */
 // Regex to check if this is search into array request.
 const IS_ARRAY_SEARCH = /(\[|\])/;
-// Regex to extract key and search request (ex: emails[primary eq true).
-// Must stay non-global: resolvePaths() calls exec() per path segment.
-const ARRAY_SEARCH = /^(.+)\[(.+)\]$/;
-// Split path on periods
-const SPLIT_PERIOD = /(?!\B"[^[]*)\.(?![^\]]*"\B)/g;
+const LINE_TERMINATOR = /[\n\r\u2028\u2029]/;
+const WORD_CHARACTER = /\w/;
+// Path of each key of a patch value, filled while an operation is applied.
+type ResolvedKeys = Map<string, string[]>;
 // Valid patch operation, value needs to be in lowercase here.
 const AUTHORIZED_OPERATION = ['remove', 'add', 'replace'];
 
@@ -153,10 +152,10 @@ function resolvePaths(path: string): string[] {
     let paths: string[];
     if (uriIndex < 0) {
         // No schema prefix - this is a core schema path
-        paths = path.split(SPLIT_PERIOD);
+        paths = splitOnPeriods(path);
     } else {
         const schemaUri = path.substring(0, uriIndex);
-        paths = path.substring(uriIndex + 1).split(SPLIT_PERIOD);
+        paths = splitOnPeriods(path.substring(uriIndex + 1));
         switch (schemaUri) {
             case CORE_SCHEMA_GROUP:
             case CORE_SCHEMA_USER:
@@ -173,10 +172,54 @@ function resolvePaths(path: string): string[] {
     for (const segment of paths) {
         // An array-search segment ("emails[primary eq true]") carries its attribute name in front of
         // the filter, so "__proto__[primary eq true]" must be rejected like "__proto__"
-        // (GHSA-33jh-378v-h6r8). ARRAY_SEARCH is non-global; exec() in this loop is safe.
-        rejectDangerousKey(ARRAY_SEARCH.exec(segment)?.[1] ?? segment);
+        // (GHSA-33jh-378v-h6r8).
+        rejectDangerousKey(parseArraySearch(segment)?.attrName ?? segment);
     }
     return paths;
+}
+
+/**
+ * Split a path on its periods, except those followed by a closing quote (a quote with no word
+ * character after it) before the next "]": they belong to a filter value (ex: emails[value eq "a.b"]).
+ * It reads the path once, from the end, because a regex lookahead would rescan the rest of the path
+ * for each period (GHSA-96r2-7q6v-2593).
+ * @param path the path to split, without its schema URI.
+ * @return the segments of the path.
+ */
+function splitOnPeriods(path: string): string[] {
+    const segments: string[] = [];
+    let end = path.length;
+    let beforeClosingQuote = false;
+    for (let i = path.length - 1; i >= 0; i--) {
+        const char = path[i];
+        if (char === ']') {
+            beforeClosingQuote = false;
+        } else if (char === '"' && !WORD_CHARACTER.test(path.charAt(i + 1))) {
+            beforeClosingQuote = true;
+        } else if (char === '.' && !beforeClosingQuote) {
+            segments.push(path.substring(i + 1, end));
+            end = i;
+        }
+    }
+    segments.push(path.substring(0, end));
+    return segments.reverse();
+}
+
+/**
+ * Extract the attribute name and the filter of an array search (ex: emails[primary eq true]).
+ * The filter starts at the last "[" that leaves at least one character on each side. This is not a
+ * regex because finding that bracket by backtracking is quadratic (GHSA-96r2-7q6v-2593).
+ * @param segment the path segment to parse.
+ * @return the attribute name and the filter, or undefined if the segment is not an array search.
+ */
+function parseArraySearch(segment: string): { attrName: string, valuePath: string } | undefined {
+    const bracketIndex = segment.lastIndexOf('[', segment.length - 3);
+    // Line terminators have always been rejected here, keep it that way. Up to scim2-parse-filter 0.3.0,
+    // parse() also took exponential time on an unclosed quote followed by newlines (GHSA-c52g-qv5r-cmjv).
+    if (bracketIndex < 1 || !segment.endsWith(']') || LINE_TERMINATOR.test(segment))
+        return undefined;
+
+    return { attrName: segment.substring(0, bracketIndex), valuePath: segment.slice(bracketIndex + 1, -1) };
 }
 
 function applyRemoveOperation<T extends ScimResource>(scimResource: T, patch: ScimPatchRemoveOperation): T {
@@ -244,8 +287,11 @@ function applyAddOrReplaceOperation<T extends ScimResource>(scimResource: T, pat
     let resources_scoped: Record<string, any>[];
     validatePatchOperation(patch);
 
+    // The same value can be applied to many items, so each of its keys is parsed once per operation.
+    const resolvedKeys: ResolvedKeys = new Map();
+
     if (!patch.path)
-        return addOrReplaceAttribute(scimResource, patch);
+        return addOrReplaceAttribute(scimResource, patch, resolvedKeys);
 
     // We navigate till the second to last of the path.
     const paths = resolvePaths(patch.path);
@@ -275,7 +321,7 @@ function applyAddOrReplaceOperation<T extends ScimResource>(scimResource: T, pat
                 rejectDangerousKey(parsedPath.attrPath);
                 const result: any = {};
                 result[parsedPath.attrPath] = parsedPath.compValue;
-                result[lastSubPath] = addOrReplaceAttribute(undefined, patch, true);
+                result[lastSubPath] = addOrReplaceAttribute(undefined, patch, resolvedKeys, true);
                 resource[e.attrName] = [...(existing ?? []), result];
                 return scimResource;
             } else if (
@@ -300,7 +346,7 @@ function applyAddOrReplaceOperation<T extends ScimResource>(scimResource: T, pat
     if (!IS_ARRAY_SEARCH.test(lastSubPath)) {
         for (const resource of resources_scoped) {
             const key = resolveKey(resource, lastSubPath);
-            resource[key] = addOrReplaceAttribute(resource[key], patch);
+            resource[key] = addOrReplaceAttribute(resource[key], patch, resolvedKeys);
         }
         return scimResource;   
     }
@@ -333,7 +379,7 @@ function applyAddOrReplaceOperation<T extends ScimResource>(scimResource: T, pat
                 // An element is a primitive value or an object (RFC 7643 section 2.4), "remove" is the way to delete it.
                 if (patch.value === null)
                     throw new InvalidScimPatchOp(`The elements of a multi-valued attribute can't be null (${patch.path}).`);
-                array[i] = addOrReplaceAttribute(array[i], patch);
+                array[i] = addOrReplaceAttribute(array[i], patch, resolvedKeys);
             }
         }
     }
@@ -349,11 +395,11 @@ function applyAddOrReplaceOperation<T extends ScimResource>(scimResource: T, pat
  */
 function extractArray(subPath: string, schema: any): ScimSearchQuery {
     // We extract the key of the table and what is inside [].
-    const matchRequest = subPath.match(ARRAY_SEARCH);
-    if (!matchRequest)
+    const arraySearch = parseArraySearch(subPath);
+    if (!arraySearch)
         throw new InvalidScimPatchOp(`This part of the path ${subPath} is invalid for SCIM patch request.`);
 
-    const [, attrName, valuePath] = matchRequest;
+    const { attrName, valuePath } = arraySearch;
     // Use-site denylist: resolvePaths already rejects these, but extractArray is what
     // actually indexes the resource (GHSA-33jh-378v-h6r8). Keep both in sync.
     rejectDangerousKey(attrName);
@@ -437,10 +483,12 @@ function navigate(inputSchema: any, paths: string[], options: NavigateOptions = 
  * Add or Replace a property in the ScimResource
  * @param property The property we want to replace
  * @param patch The patch operation
+ * @param resolvedKeys The keys of the patch value already parsed for this operation
  * @param multiValuedPathFilter True if thi is a multivalued path filter query
  * @return the patched property
  */
-function addOrReplaceAttribute(property: any, patch: ScimPatchAddReplaceOperation, multiValuedPathFilter?: boolean): any {
+function addOrReplaceAttribute(property: any, patch: ScimPatchAddReplaceOperation, resolvedKeys: ResolvedKeys,
+                               multiValuedPathFilter?: boolean): any {
     if (Array.isArray(property)) {
         if (Array.isArray(patch.value)) {
             // if we're adding an array, we need to remove duplicated values from existing array
@@ -457,7 +505,7 @@ function addOrReplaceAttribute(property: any, patch: ScimPatchAddReplaceOperatio
             if (patch.value === null)
                 return [];
             return property.map( 
-                (it) => addOrReplaceAttribute(it,patch,multiValuedPathFilter)
+                (it) => addOrReplaceAttribute(it, patch, resolvedKeys, multiValuedPathFilter)
             );
         }
         const a = property;
@@ -467,7 +515,7 @@ function addOrReplaceAttribute(property: any, patch: ScimPatchAddReplaceOperatio
     }
 
     if (property !== null && typeof property === 'object') {
-        return addOrReplaceObjectAttribute(property, patch, multiValuedPathFilter);
+        return addOrReplaceObjectAttribute(property, patch, resolvedKeys, multiValuedPathFilter);
     }
 
     // If the target location specifies a single-valued attribute, the existing value is replaced.
@@ -478,9 +526,11 @@ function addOrReplaceAttribute(property: any, patch: ScimPatchAddReplaceOperatio
  * addOrReplaceObjectAttribute will add an attribute if it is an object
  * @param property The property we want to replace
  * @param patch The patch operation
+ * @param resolvedKeys The keys of the patch value already parsed for this operation
  * @param multiValuedPathFilter True if thi is a multivalued path filter query
  */
-function addOrReplaceObjectAttribute(property: any, patch: ScimPatchAddReplaceOperation, multiValuedPathFilter?: boolean): any {
+function addOrReplaceObjectAttribute(property: any, patch: ScimPatchAddReplaceOperation, resolvedKeys: ResolvedKeys,
+                                     multiValuedPathFilter?: boolean): any {
     if (patch.value === null || typeof patch.value !== 'object') {
         // Without a path the property is the resource itself, which only a set of attributes can patch.
         if (!patch.path || (isAddOperation(patch.op) && !multiValuedPathFilter))
@@ -491,7 +541,12 @@ function addOrReplaceObjectAttribute(property: any, patch: ScimPatchAddReplaceOp
 
     // We add all the patch values to the property object.
     for (const [key, value] of Object.entries(patch.value)) {
-        assign(property, resolvePaths(key), value, patch.op);
+        let keyPath = resolvedKeys.get(key);
+        if (!keyPath) {
+            keyPath = resolvePaths(key);
+            resolvedKeys.set(key, keyPath);
+        }
+        assign(property, keyPath, value, patch.op);
     }
     return property;
 }
