@@ -137,7 +137,7 @@ function validatePatchOperation(operation: ScimPatchOperation): void {
     if (typeof operation.op !== 'string' || !isValidOperation(operation.op))
         throw new InvalidScimPatchRequest(`Invalid op "${operation.op}" in the request.`);
 
-    if (operation.op === 'remove' && !operation.path)
+    if (operation.op.toLowerCase() === 'remove' && !operation.path)
         throw new NoPathInScimPatchOp();
 
     if (isAddOperation(operation.op) && !('value' in operation))
@@ -330,6 +330,9 @@ function applyAddOrReplaceOperation<T extends ScimResource>(scimResource: T, pat
         for (let i = 0; i < array.length; i++) {
             // We are sure to find at least one index because matchFilter comes from array.
             if(matchFilter.includes(array[i])){
+                // An element is a primitive value or an object (RFC 7643 section 2.4), "remove" is the way to delete it.
+                if (patch.value === null)
+                    throw new InvalidScimPatchOp(`The elements of a multi-valued attribute can't be null (${patch.path}).`);
                 array[i] = addOrReplaceAttribute(array[i], patch);
             }
         }
@@ -414,13 +417,13 @@ function navigate(inputSchema: any, paths: string[], options: NavigateOptions = 
             });
         }
 
-        // Every element scoped so far must be a complex attribute (a non-null object).
-        // Arrays pass `typeof === "object"`; a multi-valued attribute without a filter is
-        // flattened by the flatMap above into its elements, so an array of primitives
-        // becomes those primitives here and is rejected. Do not add Array.isArray() without
-        // covering unfiltered paths such as emails.<subAttr>, which rely on that flattening.
+        // Every element scoped so far must be a complex attribute.
+        // A multi-valued attribute without a filter (ex: emails.<subAttr>) is flattened by the
+        // flatMap above into its elements, so an array of primitives becomes those primitives here
+        // and is rejected. Only one level is flattened: an element that is still an array was nested
+        // in another array, which SCIM does not allow, and is rejected too (GHSA-fv66-5545-ppgw).
         for (const schema of schemas) {
-            if (schema === null || typeof schema !== 'object') {
+            if (!isComplexAttribute(schema)) {
                 if (options.isRemoveOp)
                     throw new InvalidRemoveOpPath();
                 throw new InvalidScimPatchOp(`Attribute "${subPath}" is not a complex attribute, it can't contain sub-attributes.`);
@@ -450,6 +453,9 @@ function addOrReplaceAttribute(property: any, patch: ScimPatchAddReplaceOperatio
         }
 
         if(isReplaceOperation(patch.op)){
+            // null unassigns the attribute, which is equivalent to an empty array (RFC 7643 section 2.5).
+            if (patch.value === null)
+                return [];
             return property.map( 
                 (it) => addOrReplaceAttribute(it,patch,multiValuedPathFilter)
             );
@@ -475,8 +481,9 @@ function addOrReplaceAttribute(property: any, patch: ScimPatchAddReplaceOperatio
  * @param multiValuedPathFilter True if thi is a multivalued path filter query
  */
 function addOrReplaceObjectAttribute(property: any, patch: ScimPatchAddReplaceOperation, multiValuedPathFilter?: boolean): any {
-    if (typeof patch.value !== 'object') {
-        if (isAddOperation(patch.op) && !multiValuedPathFilter)
+    if (patch.value === null || typeof patch.value !== 'object') {
+        // Without a path the property is the resource itself, which only a set of attributes can patch.
+        if (!patch.path || (isAddOperation(patch.op) && !multiValuedPathFilter))
             throw new InvalidScimPatchOp('Invalid patch query.');
 
         return patch.value;
@@ -503,10 +510,11 @@ function assign(obj:any, keyPath:Array<string>, value:any, op: string) {
         // Use an own-property check ("in" walks the prototype chain) so an inherited key
         // (e.g. toString) is treated as missing and a fresh own container is created,
         // instead of descending into a shared built-in (GHSA-2mhw-wcx5-v3xj).
-        if (!Object.prototype.hasOwnProperty.call(obj, key)){
-            obj[key] = {};
-        }
-        obj = obj[key];
+        // A null attribute is unassigned, so it is replaced with a container as well.
+        const existing = Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+        obj = existing ?? (obj[key] = {});
+        if (!isComplexAttribute(obj))
+            throw new InvalidScimPatchOp(`Attribute "${key}" is not a complex attribute, it can't contain sub-attributes.`);
     }
 
     // If the attribute is an array and the operation is "add",
@@ -524,6 +532,14 @@ function assign(obj:any, keyPath:Array<string>, value:any, op: string) {
         return;
     }
     obj[keyPath[lastKeyIndex]] = value;
+}
+
+/**
+ * Only a complex attribute can contain sub-attributes. Writing one to a primitive throws a raw TypeError,
+ * and writing one to an array can set its `length` and block the event loop (GHSA-fv66-5545-ppgw).
+ */
+function isComplexAttribute(value: any): boolean {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 function rejectDangerousKey(key: string): void {

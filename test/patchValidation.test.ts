@@ -55,6 +55,17 @@ describe('PATCH Validation', () => {
         return done();
     });
 
+    it('Operation Remove (capital first letter) without path', done => {
+        const patch: any = {
+            schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+            Operations: [{
+                op: 'Remove'
+            }]
+        };
+        expect(() => patchBodyValidation(patch)).to.throw(NoPathInScimPatchOp);
+        return done();
+    });
+
     it('Operation add without value', done => {
         const patch: any = {
             schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
